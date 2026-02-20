@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Build
+dist/
+build/
+
+# Virtual env
+.venv/
+
+# Test / Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Lint
+.ruff_cache/
+
+# Env / Secrets
+.env
+
+# Lock
+uv.lock
+
+# Internal docs (keep locally, exclude from repo)
+docs/
+scripts/
+CLAUDE.md
