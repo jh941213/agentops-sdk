@@ -21,8 +21,12 @@ Usage:
 
 from __future__ import annotations
 
+import builtins
 import functools
+import importlib.metadata
 import logging
+import re
+import sys
 from typing import Any
 
 from opentelemetry.trace import StatusCode
@@ -44,6 +48,55 @@ logger = logging.getLogger("agent_ops_sdk.instrument.auto_instrument")
 # Store original methods for unpatch
 _ORIGINALS: dict[str, Any] = {}
 _PATCHED_PROVIDERS: set[str] = set()
+_IMPORT_HOOK_ENABLED = False
+_ORIGINAL_IMPORT = builtins.__import__
+_AUTO_IMPORT_PROVIDERS: set[str] = set()
+_PATCH_IN_PROGRESS: set[str] = set()
+
+_PROVIDER_VERSION_GATES: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    # provider: (distribution_name, min_version, module prefixes)
+    "openai": ("openai", "1.0.0", ("openai",)),
+    "anthropic": ("anthropic", "0.32.0", ("anthropic",)),
+    "google_genai": ("google-genai", "0.1.0", ("google.genai",)),
+    "cohere": ("cohere", "5.0.0", ("cohere",)),
+    "mistral": ("mistralai", "1.0.0", ("mistralai",)),
+    "litellm": ("litellm", "1.0.0", ("litellm",)),
+    "groq": ("groq", "0.5.0", ("groq",)),
+    "together": ("together", "1.0.0", ("together",)),
+    "watsonx": ("ibm-watsonx-ai", "1.0.0", ("ibm_watsonx_ai",)),
+}
+
+
+def _version_tuple(version_text: str) -> tuple[int, ...]:
+    """Convert loose version strings to comparable integer tuples."""
+    parts = re.findall(r"\d+", version_text)
+    return tuple(int(p) for p in parts[:4]) if parts else (0,)
+
+
+def _is_version_supported(provider: str) -> bool:
+    """Return whether installed package version satisfies the minimum gate."""
+    gate = _PROVIDER_VERSION_GATES.get(provider)
+    if gate is None:
+        return True
+
+    dist_name, min_version, _ = gate
+    try:
+        installed = importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    except Exception:
+        logger.debug("Could not resolve version for %s", dist_name, exc_info=True)
+        return True
+
+    supported = _version_tuple(installed) >= _version_tuple(min_version)
+    if not supported:
+        logger.info(
+            "Skipping %s instrumentation: installed %s < required %s",
+            provider,
+            installed,
+            min_version,
+        )
+    return supported
 
 
 # ------------------------------------------------------------------
@@ -82,22 +135,44 @@ class _TracedAsyncStream(_BaseTracedAsyncStream):
 # ------------------------------------------------------------------
 
 
-def _setup_span(span: Any, provider: str, kwargs: dict[str, Any]) -> None:
+def _operation_to_gen_ai_name(operation: str) -> str:
+    """Map SDK method operations to GenAI semantic operation names."""
+    lowered = operation.lower()
+    if "embedding" in lowered:
+        return "embeddings"
+    if "image" in lowered:
+        return "image_generation"
+    return "chat"
+
+
+def _setup_span(
+    span: Any,
+    provider: str,
+    kwargs: dict[str, Any],
+    *,
+    operation: str = "chat",
+) -> None:
     """Set common span attributes for auto-instrumented calls."""
     span.set_attribute("agentops.observation_type", "generation")
-    span.set_attribute("gen_ai.operation.name", "chat")
+    span.set_attribute("gen_ai.operation.name", _operation_to_gen_ai_name(operation))
     span.set_attribute("gen_ai.system", provider)
     span.set_attribute("gen_ai.provider.name", provider)
     _apply_baggage_to_span(span)
 
-    model = kwargs.get("model")
+    model = kwargs.get("model") or kwargs.get("model_id")
     if model:
         span.set_attribute("gen_ai.request.model", str(model))
 
     # Capture input (messages for OpenAI/Anthropic, contents for Google)
-    messages = kwargs.get("messages") or kwargs.get("contents")
-    if messages:
-        span.set_attribute("agentops.input", _safe_serialize(messages))
+    payload = (
+        kwargs.get("messages")
+        or kwargs.get("contents")
+        or kwargs.get("input")
+        or kwargs.get("prompt")
+        or kwargs.get("instructions")
+    )
+    if payload is not None:
+        span.set_attribute("agentops.input", _safe_serialize(payload))
 
     # Capture optional generation parameters
     for key, attr in (
@@ -134,7 +209,7 @@ def _make_wrapper(
 
             if is_stream:
                 span = _get_tracer().start_span(span_name)
-                _setup_span(span, provider, kwargs)
+                _setup_span(span, provider, kwargs, operation=operation)
                 try:
                     result = await original(self_obj, *args, **kwargs)
                     return _TracedAsyncStream(result, span)
@@ -146,7 +221,7 @@ def _make_wrapper(
                     raise
 
             with _get_tracer().start_as_current_span(span_name) as span:
-                _setup_span(span, provider, kwargs)
+                _setup_span(span, provider, kwargs, operation=operation)
                 try:
                     result = await original(self_obj, *args, **kwargs)
                     _apply_llm_attributes(span, result)
@@ -168,7 +243,7 @@ def _make_wrapper(
 
         if is_stream:
             span = _get_tracer().start_span(span_name)
-            _setup_span(span, provider, kwargs)
+            _setup_span(span, provider, kwargs, operation=operation)
             try:
                 result = original(self_obj, *args, **kwargs)
                 return _TracedSyncStream(result, span)
@@ -180,7 +255,7 @@ def _make_wrapper(
                 raise
 
         with _get_tracer().start_as_current_span(span_name) as span:
-            _setup_span(span, provider, kwargs)
+            _setup_span(span, provider, kwargs, operation=operation)
             try:
                 result = original(self_obj, *args, **kwargs)
                 _apply_llm_attributes(span, result)
@@ -210,7 +285,7 @@ def _make_stream_wrapper(
         @functools.wraps(original)
         async def async_wrapper(self_obj: Any, *args: Any, **kwargs: Any) -> Any:
             span = _get_tracer().start_span(span_name)
-            _setup_span(span, provider, kwargs)
+            _setup_span(span, provider, kwargs, operation=operation)
             try:
                 result = await original(self_obj, *args, **kwargs)
                 return _TracedAsyncStream(result, span)
@@ -226,7 +301,7 @@ def _make_stream_wrapper(
     @functools.wraps(original)
     def sync_wrapper(self_obj: Any, *args: Any, **kwargs: Any) -> Any:
         span = _get_tracer().start_span(span_name)
-        _setup_span(span, provider, kwargs)
+        _setup_span(span, provider, kwargs, operation=operation)
         try:
             result = original(self_obj, *args, **kwargs)
             return _TracedSyncStream(result, span)
@@ -258,7 +333,7 @@ def _make_function_wrapper(
 
             if is_stream:
                 span = _get_tracer().start_span(span_name)
-                _setup_span(span, provider, kwargs)
+                _setup_span(span, provider, kwargs, operation=operation)
                 try:
                     result = await original(*args, **kwargs)
                     return _TracedAsyncStream(result, span)
@@ -270,7 +345,7 @@ def _make_function_wrapper(
                     raise
 
             with _get_tracer().start_as_current_span(span_name) as span:
-                _setup_span(span, provider, kwargs)
+                _setup_span(span, provider, kwargs, operation=operation)
                 try:
                     result = await original(*args, **kwargs)
                     _apply_llm_attributes(span, result)
@@ -292,7 +367,7 @@ def _make_function_wrapper(
 
         if is_stream:
             span = _get_tracer().start_span(span_name)
-            _setup_span(span, provider, kwargs)
+            _setup_span(span, provider, kwargs, operation=operation)
             try:
                 result = original(*args, **kwargs)
                 return _TracedSyncStream(result, span)
@@ -304,7 +379,7 @@ def _make_function_wrapper(
                 raise
 
         with _get_tracer().start_as_current_span(span_name) as span:
-            _setup_span(span, provider, kwargs)
+            _setup_span(span, provider, kwargs, operation=operation)
             try:
                 result = original(*args, **kwargs)
                 _apply_llm_attributes(span, result)
@@ -324,29 +399,208 @@ def _make_function_wrapper(
 # ------------------------------------------------------------------
 
 
+def _patch_openai_method(
+    *,
+    module: Any,
+    class_name: str,
+    method_name: str,
+    key: str,
+    operation: str,
+    is_async: bool = False,
+    stream_only: bool = False,
+) -> bool:
+    """Patch a single OpenAI class method and store original for restoration."""
+    cls = getattr(module, class_name, None)
+    if cls is None or not hasattr(cls, method_name):
+        return False
+
+    original = getattr(cls, method_name)
+    _ORIGINALS[key] = original
+    factory = _make_stream_wrapper if stream_only else _make_wrapper
+    setattr(cls, method_name, factory(original, "openai", operation, is_async=is_async))
+    return True
+
+
 def _patch_openai() -> bool:
-    """Patch OpenAI SDK (v1+) chat completions."""
+    """Patch OpenAI SDK with broad endpoint coverage."""
     if "openai" in _PATCHED_PROVIDERS:
         return True
 
+    patched_any = False
+
+    # Chat Completions
     try:
-        import openai.resources.chat.completions as mod
+        import openai.resources.chat.completions as chat_mod
+
+        patched_any |= _patch_openai_method(
+            module=chat_mod,
+            class_name="Completions",
+            method_name="create",
+            key="openai.Completions.create",
+            operation="chat",
+        )
+        patched_any |= _patch_openai_method(
+            module=chat_mod,
+            class_name="AsyncCompletions",
+            method_name="create",
+            key="openai.AsyncCompletions.create",
+            operation="chat",
+            is_async=True,
+        )
     except ImportError:
+        pass
+
+    # Text Completions
+    try:
+        import openai.resources.completions as completions_mod
+
+        patched_any |= _patch_openai_method(
+            module=completions_mod,
+            class_name="Completions",
+            method_name="create",
+            key="openai.TextCompletions.create",
+            operation="completion",
+        )
+        patched_any |= _patch_openai_method(
+            module=completions_mod,
+            class_name="AsyncCompletions",
+            method_name="create",
+            key="openai.TextAsyncCompletions.create",
+            operation="completion",
+            is_async=True,
+        )
+    except ImportError:
+        pass
+
+    # Embeddings
+    try:
+        import openai.resources.embeddings as embeddings_mod
+
+        patched_any |= _patch_openai_method(
+            module=embeddings_mod,
+            class_name="Embeddings",
+            method_name="create",
+            key="openai.Embeddings.create",
+            operation="embeddings",
+        )
+        patched_any |= _patch_openai_method(
+            module=embeddings_mod,
+            class_name="AsyncEmbeddings",
+            method_name="create",
+            key="openai.AsyncEmbeddings.create",
+            operation="embeddings",
+            is_async=True,
+        )
+    except ImportError:
+        pass
+
+    # Images
+    try:
+        import openai.resources.images as images_mod
+
+        patched_any |= _patch_openai_method(
+            module=images_mod,
+            class_name="Images",
+            method_name="generate",
+            key="openai.Images.generate",
+            operation="image_generate",
+        )
+        patched_any |= _patch_openai_method(
+            module=images_mod,
+            class_name="AsyncImages",
+            method_name="generate",
+            key="openai.AsyncImages.generate",
+            operation="image_generate",
+            is_async=True,
+        )
+    except ImportError:
+        pass
+
+    # Responses API
+    try:
+        import openai.resources.responses as responses_mod
+
+        patched_any |= _patch_openai_method(
+            module=responses_mod,
+            class_name="Responses",
+            method_name="create",
+            key="openai.Responses.create",
+            operation="responses",
+        )
+        patched_any |= _patch_openai_method(
+            module=responses_mod,
+            class_name="AsyncResponses",
+            method_name="create",
+            key="openai.AsyncResponses.create",
+            operation="responses",
+            is_async=True,
+        )
+    except ImportError:
+        pass
+
+    # Beta Assistants
+    try:
+        import openai.resources.beta.assistants as assistants_mod
+
+        patched_any |= _patch_openai_method(
+            module=assistants_mod,
+            class_name="Assistants",
+            method_name="create",
+            key="openai.Assistants.create",
+            operation="assistants_create",
+        )
+        patched_any |= _patch_openai_method(
+            module=assistants_mod,
+            class_name="AsyncAssistants",
+            method_name="create",
+            key="openai.AsyncAssistants.create",
+            operation="assistants_create",
+            is_async=True,
+        )
+    except ImportError:
+        pass
+
+    # Beta Runs
+    try:
+        import openai.resources.beta.threads.runs as runs_mod
+
+        patched_any |= _patch_openai_method(
+            module=runs_mod,
+            class_name="Runs",
+            method_name="create",
+            key="openai.Runs.create",
+            operation="runs_create",
+        )
+        patched_any |= _patch_openai_method(
+            module=runs_mod,
+            class_name="AsyncRuns",
+            method_name="create",
+            key="openai.AsyncRuns.create",
+            operation="runs_create",
+            is_async=True,
+        )
+        patched_any |= _patch_openai_method(
+            module=runs_mod,
+            class_name="Runs",
+            method_name="create_and_stream",
+            key="openai.Runs.create_and_stream",
+            operation="runs_stream",
+            stream_only=True,
+        )
+        patched_any |= _patch_openai_method(
+            module=runs_mod,
+            class_name="AsyncRuns",
+            method_name="create_and_stream",
+            key="openai.AsyncRuns.create_and_stream",
+            operation="runs_stream",
+            is_async=True,
+            stream_only=True,
+        )
+    except ImportError:
+        pass
+
+    if not patched_any:
         return False
-
-    if hasattr(mod, "Completions"):
-        orig = mod.Completions.create
-        _ORIGINALS["openai.Completions.create"] = orig
-        mod.Completions.create = _make_wrapper(
-            orig, "openai", "chat", is_async=False,
-        )
-
-    if hasattr(mod, "AsyncCompletions"):
-        orig = mod.AsyncCompletions.create
-        _ORIGINALS["openai.AsyncCompletions.create"] = orig
-        mod.AsyncCompletions.create = _make_wrapper(
-            orig, "openai", "chat", is_async=True,
-        )
 
     _PATCHED_PROVIDERS.add("openai")
     logger.info("Auto-instrumented OpenAI")
@@ -458,7 +712,6 @@ def _patch_mistral() -> bool:
         return True
 
     try:
-        from mistralai import models as _models  # noqa: F841
         import mistralai
     except ImportError:
         return False
@@ -706,6 +959,8 @@ def patch_all(providers: list[str] | None = None) -> list[str]:
         if patcher is None:
             logger.warning("Unknown provider: %s", name)
             continue
+        if not _is_version_supported(name):
+            continue
         try:
             if patcher():
                 patched.append(name)
@@ -719,16 +974,70 @@ def unpatch_all() -> None:
     """Restore all patched methods to their originals."""
     # OpenAI
     try:
+        import openai.resources.chat.completions as chat_mod
+
         if "openai.Completions.create" in _ORIGINALS:
-            import openai.resources.chat.completions as mod
-
-            mod.Completions.create = _ORIGINALS.pop("openai.Completions.create")
+            chat_mod.Completions.create = _ORIGINALS.pop("openai.Completions.create")
         if "openai.AsyncCompletions.create" in _ORIGINALS:
-            import openai.resources.chat.completions as mod
+            chat_mod.AsyncCompletions.create = _ORIGINALS.pop("openai.AsyncCompletions.create")
+    except ImportError:
+        pass
+    try:
+        import openai.resources.completions as text_mod
 
-            mod.AsyncCompletions.create = _ORIGINALS.pop(
-                "openai.AsyncCompletions.create"
-            )
+        if "openai.TextCompletions.create" in _ORIGINALS:
+            text_mod.Completions.create = _ORIGINALS.pop("openai.TextCompletions.create")
+        if "openai.TextAsyncCompletions.create" in _ORIGINALS:
+            text_mod.AsyncCompletions.create = _ORIGINALS.pop("openai.TextAsyncCompletions.create")
+    except ImportError:
+        pass
+    try:
+        import openai.resources.embeddings as emb_mod
+
+        if "openai.Embeddings.create" in _ORIGINALS:
+            emb_mod.Embeddings.create = _ORIGINALS.pop("openai.Embeddings.create")
+        if "openai.AsyncEmbeddings.create" in _ORIGINALS:
+            emb_mod.AsyncEmbeddings.create = _ORIGINALS.pop("openai.AsyncEmbeddings.create")
+    except ImportError:
+        pass
+    try:
+        import openai.resources.images as images_mod
+
+        if "openai.Images.generate" in _ORIGINALS:
+            images_mod.Images.generate = _ORIGINALS.pop("openai.Images.generate")
+        if "openai.AsyncImages.generate" in _ORIGINALS:
+            images_mod.AsyncImages.generate = _ORIGINALS.pop("openai.AsyncImages.generate")
+    except ImportError:
+        pass
+    try:
+        import openai.resources.responses as responses_mod
+
+        if "openai.Responses.create" in _ORIGINALS:
+            responses_mod.Responses.create = _ORIGINALS.pop("openai.Responses.create")
+        if "openai.AsyncResponses.create" in _ORIGINALS:
+            responses_mod.AsyncResponses.create = _ORIGINALS.pop("openai.AsyncResponses.create")
+    except ImportError:
+        pass
+    try:
+        import openai.resources.beta.assistants as assistants_mod
+
+        if "openai.Assistants.create" in _ORIGINALS:
+            assistants_mod.Assistants.create = _ORIGINALS.pop("openai.Assistants.create")
+        if "openai.AsyncAssistants.create" in _ORIGINALS:
+            assistants_mod.AsyncAssistants.create = _ORIGINALS.pop("openai.AsyncAssistants.create")
+    except ImportError:
+        pass
+    try:
+        import openai.resources.beta.threads.runs as runs_mod
+
+        if "openai.Runs.create" in _ORIGINALS:
+            runs_mod.Runs.create = _ORIGINALS.pop("openai.Runs.create")
+        if "openai.AsyncRuns.create" in _ORIGINALS:
+            runs_mod.AsyncRuns.create = _ORIGINALS.pop("openai.AsyncRuns.create")
+        if "openai.Runs.create_and_stream" in _ORIGINALS:
+            runs_mod.Runs.create_and_stream = _ORIGINALS.pop("openai.Runs.create_and_stream")
+        if "openai.AsyncRuns.create_and_stream" in _ORIGINALS:
+            runs_mod.AsyncRuns.create_and_stream = _ORIGINALS.pop("openai.AsyncRuns.create_and_stream")
     except ImportError:
         pass
 
@@ -849,6 +1158,104 @@ def unpatch_all() -> None:
             if key.startswith("watsonx."):
                 _ORIGINALS.pop(key, None)
 
+    # Also disable import-hook auto instrumentation, if enabled.
+    uninstrument_on_import()
+
     _PATCHED_PROVIDERS.clear()
     _ORIGINALS.clear()
     logger.info("Unpatched all providers")
+
+
+def _provider_for_module_name(module_name: str) -> str | None:
+    """Resolve provider name from imported module path."""
+    for provider, (_, _, prefixes) in _PROVIDER_VERSION_GATES.items():
+        for prefix in prefixes:
+            if module_name == prefix or module_name.startswith(prefix + "."):
+                return provider
+    return None
+
+
+def _import_hook(
+    name: str,
+    globals_dict: dict[str, Any] | None = None,
+    locals_dict: dict[str, Any] | None = None,
+    fromlist: tuple[str, ...] | list[str] = (),
+    level: int = 0,
+) -> Any:
+    """Import hook that patches providers when their modules are imported."""
+    result = _ORIGINAL_IMPORT(name, globals_dict, locals_dict, fromlist, level)
+
+    try:
+        if not _AUTO_IMPORT_PROVIDERS:
+            return result
+
+        candidates = [name]
+        for item in fromlist or ():
+            if isinstance(item, str) and item:
+                candidates.append(f"{name}.{item}")
+
+        for mod_name in candidates:
+            provider = _provider_for_module_name(mod_name)
+            if provider is None or provider not in _AUTO_IMPORT_PROVIDERS:
+                continue
+            if provider in _PATCHED_PROVIDERS or provider in _PATCH_IN_PROGRESS:
+                continue
+            if not _is_version_supported(provider):
+                continue
+
+            patcher = _PROVIDER_PATCHERS.get(provider)
+            if patcher is None:
+                continue
+
+            _PATCH_IN_PROGRESS.add(provider)
+            try:
+                patcher()
+            except Exception:
+                logger.debug("Auto import-hook patch failed for %s", provider, exc_info=True)
+            finally:
+                _PATCH_IN_PROGRESS.discard(provider)
+    except Exception:
+        logger.debug("Import hook post-processing failed", exc_info=True)
+
+    return result
+
+
+def instrument_on_import(providers: list[str] | None = None) -> list[str]:
+    """Enable import-hook auto instrumentation with version-gated patching."""
+    targets = set(providers or list(_PROVIDER_PATCHERS.keys()))
+    valid_targets = {name for name in targets if name in _PROVIDER_PATCHERS}
+
+    global _AUTO_IMPORT_PROVIDERS
+    _AUTO_IMPORT_PROVIDERS = valid_targets
+
+    global _IMPORT_HOOK_ENABLED, _ORIGINAL_IMPORT
+    if not _IMPORT_HOOK_ENABLED:
+        _ORIGINAL_IMPORT = builtins.__import__
+        builtins.__import__ = _import_hook  # type: ignore[assignment]
+        _IMPORT_HOOK_ENABLED = True
+
+    # Patch immediately for providers that are already imported.
+    for mod_name in tuple(sys.modules.keys()):
+        provider = _provider_for_module_name(mod_name)
+        if provider is None or provider not in _AUTO_IMPORT_PROVIDERS:
+            continue
+        if provider in _PATCHED_PROVIDERS:
+            continue
+        patcher = _PROVIDER_PATCHERS.get(provider)
+        if patcher is None or not _is_version_supported(provider):
+            continue
+        try:
+            patcher()
+        except Exception:
+            logger.debug("Immediate patch on import enable failed for %s", provider, exc_info=True)
+
+    return sorted(valid_targets)
+
+
+def uninstrument_on_import() -> None:
+    """Disable import-hook auto instrumentation."""
+    global _IMPORT_HOOK_ENABLED, _AUTO_IMPORT_PROVIDERS
+    if _IMPORT_HOOK_ENABLED:
+        builtins.__import__ = _ORIGINAL_IMPORT  # type: ignore[assignment]
+        _IMPORT_HOOK_ENABLED = False
+    _AUTO_IMPORT_PROVIDERS.clear()

@@ -43,7 +43,12 @@ from agent_ops_sdk.eval.metrics import (
     register_custom_metric,
 )
 from agent_ops_sdk.instrument.auto_framework import patch_frameworks, unpatch_frameworks
-from agent_ops_sdk.instrument.auto_instrument import patch_all, unpatch_all
+from agent_ops_sdk.instrument.auto_instrument import (
+    instrument_on_import,
+    patch_all,
+    uninstrument_on_import,
+    unpatch_all,
+)
 from agent_ops_sdk.instrument.context import (
     get_current_observation_id,
     get_current_trace_id,
@@ -60,6 +65,10 @@ from agent_ops_sdk.instrument.shortcuts import (
     task,
     tool,
     workflow,
+)
+from agent_ops_sdk.integration.callbacks import (
+    DSPyCallbackHandler,
+    LangChainCallbackHandler,
 )
 from agent_ops_sdk.types import (
     AgentOpsConfig,
@@ -93,6 +102,9 @@ __all__ = [
     "guardrail",
     "generation",
     "retriever",
+    # Callback integrations
+    "LangChainCallbackHandler",
+    "DSPyCallbackHandler",
     # Context
     "trace_context",
     "update_current_observation",
@@ -102,6 +114,8 @@ __all__ = [
     # Auto-instrumentation (providers)
     "patch_all",
     "unpatch_all",
+    "instrument_on_import",
+    "uninstrument_on_import",
     # Auto-instrumentation (frameworks)
     "patch_frameworks",
     "unpatch_frameworks",

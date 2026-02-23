@@ -120,10 +120,16 @@ class AgentOpsClient:
 
         # Auto-instrumentation (LLM providers)
         self._auto_instrumented: list[str] = []
+        self._import_hook_instrumented = False
         if auto_instrument:
-            from agent_ops_sdk.instrument.auto_instrument import patch_all
+            from agent_ops_sdk.instrument.auto_instrument import (
+                instrument_on_import,
+                patch_all,
+            )
 
             self._auto_instrumented = patch_all(instrument_providers)
+            instrument_on_import(instrument_providers)
+            self._import_hook_instrumented = True
 
         # Auto-instrumentation (agent frameworks)
         # Defaults to auto_instrument value when not explicitly set
@@ -315,6 +321,12 @@ class AgentOpsClient:
 
             unpatch_all()
             self._auto_instrumented = []
+            self._import_hook_instrumented = False
+        elif self._import_hook_instrumented:
+            from agent_ops_sdk.instrument.auto_instrument import uninstrument_on_import
+
+            uninstrument_on_import()
+            self._import_hook_instrumented = False
         if self._auto_fw_instrumented:
             from agent_ops_sdk.instrument.auto_framework import unpatch_frameworks
 
