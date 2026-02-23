@@ -2,6 +2,8 @@
 
 Public API:
     AgentOpsClient      - Main entry point
+    init/get_client     - Module-level compatibility initialization APIs
+    start_trace/end_trace - Explicit root trace control helpers
     instrument          - Tracing decorator
     agent, tool, task, workflow, guardrail, generation, retriever
                         - Convenience decorators (shorthand for @instrument)
@@ -26,6 +28,13 @@ Public API:
 """
 
 from agent_ops_sdk.client import AgentOpsClient
+from agent_ops_sdk.compat import (
+    TraceContext,
+    end_trace,
+    get_client,
+    init,
+    start_trace,
+)
 from agent_ops_sdk.eval.auto_metrics import TraceStats
 from agent_ops_sdk.eval.metrics import (
     all_metrics,
@@ -70,6 +79,11 @@ from agent_ops_sdk.validation import (
 __all__ = [
     # Core
     "AgentOpsClient",
+    "init",
+    "get_client",
+    "start_trace",
+    "end_trace",
+    "TraceContext",
     "instrument",
     # Convenience decorators
     "agent",
